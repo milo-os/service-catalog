@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -55,7 +56,8 @@ const (
 	// bindings are rebuilt with nothing having changed. Catalog and
 	// entitlement changes arrive as events and do not wait for it. What does
 	// is a binding a customer edits or deletes, which no watch here sees, and
-	// a fan-out event that was missed.
+	// a fan-out event that was missed. A project with no Active entitlement
+	// takes part only while some agent reaches every project; see Reconcile.
 	capabilityBindingResyncInterval = time.Hour
 
 	// capabilityBindingResyncJitter spreads each resync over up to this
@@ -85,29 +87,50 @@ const (
 // from scratch, not just whatever triggered it. Three things must all be true
 // for an agent to reach a project:
 //
-//	gate 1: the project's ServiceEntitlement for the service is Active
+//	gate 1: the project's ServiceEntitlement for the service is Active, or
+//	        the agent asks for spec.visibility.entitlement None and the
+//	        platform owner has allowlisted it in EntitlementFreeAgents (#93);
+//	        on that path the Service must also be Published
 //	gate 2: a ServiceAgent for that service is Published
 //	gate 3: that agent has a Published ServiceAgentConfiguration; the newest
 //	        one (creation time, ties broken by name) supplies the content
 //
 // When any of them stops being true the binding is deleted, and the project's
-// assistant simply stops offering that service's help.
+// assistant simply stops offering that service's help. Setting an agent back
+// to Required, or taking it off the allowlist, is gate 1 closing in every
+// project without an entitlement.
 //
 // ServiceEntitlements live in the project; Service, ServiceAgent, and
 // ServiceAgentConfiguration live on the root cluster and are read through
 // rootClient.
 type CapabilityBindingReconciler struct {
 	// rootClient reads the cluster-scoped catalog objects. They live outside
-	// every project, so a project's own client cannot see them.
+	// every project, so a project's own client cannot see them. It reads the
+	// root manager's cache, which also feeds the Service, ServiceAgent and
+	// ServiceAgentConfiguration watches: a reconcile those watches trigger must
+	// read from the same cache, or it can act on the state from before the
+	// event.
 	rootClient    client.Client
 	rootAPIReader client.Reader
 	Manager       mcmanager.Manager
 	Scheme        *runtime.Scheme
 
+	// EntitlementFreeAgents is the platform owner's allowlist, from operator
+	// config: the ServiceAgents, by name, whose request for
+	// spec.visibility.entitlement None is honoured. Any other agent is gated
+	// on entitlement whatever it asks for.
+	EntitlementFreeAgents map[string]struct{}
+
 	// warnedAgents remembers which agents we have already complained about, so
 	// a misconfigured one is reported once rather than on every pass over every
 	// project.
 	warnedAgents sync.Map
+
+	// projects holds the projects this controller is currently engaged with,
+	// keyed by cluster name, so a change to an agent that reaches every
+	// project can be fanned out to all of them, and a request for a project
+	// that has since gone away can be dropped. See projectEngagementSource.
+	projects sync.Map
 }
 
 // +kubebuilder:rbac:groups=services.miloapis.com,resources=serviceentitlements,verbs=get;list;watch
@@ -142,6 +165,7 @@ func (r *CapabilityBindingReconciler) Reconcile(ctx context.Context, req mcrecon
 			// Reconciliation includes pruning bindings after entitlements are
 			// removed. Keep retrying while the Project exists so a transient
 			// disengagement cannot strand stale bindings or finalization work.
+			// A project that is gone altogether was already skipped above.
 			return ctrl.Result{RequeueAfter: projectLifecycleRetryInterval}, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("failed to get consumer cluster %q: %w", consumerProject, err)
@@ -160,23 +184,20 @@ func (r *CapabilityBindingReconciler) Reconcile(ctx context.Context, req mcrecon
 	if err := consumerClient.List(ctx, &entitlementList); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to list ServiceEntitlements: %w", err)
 	}
-	active := make([]*servicesv1alpha1.ServiceEntitlement, 0, len(entitlementList.Items))
+	entitled := make(map[string]struct{}, len(entitlementList.Items))
 	for i := range entitlementList.Items {
 		e := &entitlementList.Items[i]
 		if e.DeletionTimestamp.IsZero() && e.Status.Phase == servicesv1alpha1.EntitlementPhaseActive {
-			active = append(active, e)
+			entitled[e.Spec.ServiceRef.Name] = struct{}{}
 		}
 	}
-	// Keep the order stable so repeated passes do the same work in the same
-	// order rather than following list order.
-	sort.Slice(active, func(i, j int) bool {
-		return active[i].Spec.ServiceRef.Name < active[j].Spec.ServiceRef.Name
-	})
 
 	var agentList servicesv1alpha1.ServiceAgentList
 	if err := r.rootClient.List(ctx, &agentList); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to list ServiceAgents: %w", err)
 	}
+	// Keep the order stable so repeated passes do the same work in the same
+	// order rather than following list order.
 	sort.Slice(agentList.Items, func(i, j int) bool { return agentList.Items[i].Name < agentList.Items[j].Name })
 
 	// An agent naming a service that is not in the catalog can never reach a
@@ -184,45 +205,66 @@ func (r *CapabilityBindingReconciler) Reconcile(ctx context.Context, req mcrecon
 	// tell apart from "nobody is entitled to it", so say so plainly — once.
 	r.warnUnresolvableAgents(ctx, agentList.Items)
 
+	// Services are read once per pass, however many agents name them.
+	services := make(map[string]*servicesv1alpha1.Service)
 	desired := make(map[string]struct{})
+	reachesEveryProject := false
 
-	for _, entitlement := range active {
-		serviceRefName := entitlement.Spec.ServiceRef.Name
+	for i := range agentList.Items {
+		agent := &agentList.Items[i]
+		serviceRefName := agent.Spec.ServiceRef.Name
+
+		// Gate 1.
+		_, isEntitled := entitled[serviceRefName]
+		if !isEntitled && !r.waivesEntitlement(agent) {
+			continue
+		}
+		// Gate 2.
+		if agent.Spec.Phase != servicesv1alpha1.PhasePublished {
+			continue
+		}
+		if r.waivesEntitlement(agent) {
+			reachesEveryProject = true
+		}
 
 		// The service supplies the full name tool usage is billed against.
 		// Without it there is nothing worth projecting; retry on the next pass.
-		var svc servicesv1alpha1.Service
-		if err := r.rootClient.Get(ctx, types.NamespacedName{Name: serviceRefName}, &svc); err != nil {
-			if apierrors.IsNotFound(err) {
-				logger.V(1).Info("entitled service not in the catalog yet", "service", serviceRefName)
-				continue
+		svc, seen := services[serviceRefName]
+		if !seen {
+			var got servicesv1alpha1.Service
+			if err := r.rootClient.Get(ctx, types.NamespacedName{Name: serviceRefName}, &got); err != nil {
+				if !apierrors.IsNotFound(err) {
+					return ctrl.Result{}, fmt.Errorf("failed to get Service %q: %w", serviceRefName, err)
+				}
+				logger.V(1).Info("agent's service not in the catalog yet", "service", serviceRefName, "agent", agent.Name)
+			} else {
+				svc = &got
 			}
-			return ctrl.Result{}, fmt.Errorf("failed to get Service %q: %w", serviceRefName, err)
+			services[serviceRefName] = svc
+		}
+		if svc == nil {
+			continue
+		}
+		// Without an entitlement nothing else vouches for the service, so it
+		// must be live. An entitlement can only be made Active for a
+		// Published service, which is what the other path relies on.
+		if !isEntitled && svc.Spec.Phase != servicesv1alpha1.PhasePublished {
+			continue
 		}
 
-		for i := range agentList.Items {
-			agent := &agentList.Items[i]
-			if agent.Spec.ServiceRef.Name != serviceRefName {
-				continue
-			}
-			// Gate 2.
-			if agent.Spec.Phase != servicesv1alpha1.PhasePublished {
-				continue
-			}
-			// Gate 3.
-			sac, err := r.latestPublishedAgentConfiguration(ctx, agent.Name)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if sac == nil {
-				continue
-			}
-
-			if err := r.upsertCapabilityBinding(ctx, consumerClient, &svc, agent, sac); err != nil {
-				return ctrl.Result{}, err
-			}
-			desired[agent.Name] = struct{}{}
+		// Gate 3.
+		sac, err := r.latestPublishedAgentConfiguration(ctx, agent.Name)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
+		if sac == nil {
+			continue
+		}
+
+		if err := r.upsertCapabilityBinding(ctx, consumerClient, svc, agent, sac); err != nil {
+			return ctrl.Result{}, err
+		}
+		desired[agent.Name] = struct{}{}
 	}
 
 	if err := r.pruneCapabilityBindings(ctx, consumerClient, desired); err != nil {
@@ -230,8 +272,26 @@ func (r *CapabilityBindingReconciler) Reconcile(ctx context.Context, req mcrecon
 	}
 
 	logger.V(1).Info("reconciled capability bindings",
-		"activeEntitlements", len(active), "bindings", len(desired))
+		"entitledServices", len(entitled), "bindings", len(desired))
+
+	// A project with nothing but platform-wide agents to receive needs the
+	// periodic pass only while such an agent exists; otherwise the triggers
+	// above are enough, and thousands of unentitled projects would otherwise
+	// be swept every interval for nothing.
+	if len(entitled) == 0 && !reachesEveryProject {
+		return ctrl.Result{}, nil
+	}
 	return ctrl.Result{RequeueAfter: wait.Jitter(capabilityBindingResyncInterval, capabilityBindingResyncJitter)}, nil
+}
+
+// waivesEntitlement reports whether the agent asks to reach every project and
+// the platform owner has allowlisted it, so its request is honoured.
+func (r *CapabilityBindingReconciler) waivesEntitlement(agent *servicesv1alpha1.ServiceAgent) bool {
+	if !agent.RequestsNoEntitlement() {
+		return false
+	}
+	_, ok := r.EntitlementFreeAgents[agent.Name]
+	return ok
 }
 
 // latestPublishedAgentConfiguration returns the newest Published configuration
@@ -371,7 +431,8 @@ func (r *CapabilityBindingReconciler) upsertCapabilityBinding(
 
 // pruneCapabilityBindings deletes the bindings this operator wrote that are no
 // longer wanted — an agent unpublished, its last reviewed configuration pulled,
-// or the project's entitlement withdrawn. Only bindings carrying the shared
+// the project's entitlement withdrawn, or an agent that reached every project
+// set back to Required. Only bindings carrying the shared
 // managed-by label are considered, so a hand-written one is left alone.
 func (r *CapabilityBindingReconciler) pruneCapabilityBindings(
 	ctx context.Context,
@@ -402,18 +463,35 @@ func (r *CapabilityBindingReconciler) pruneCapabilityBindings(
 
 // SetupWithManager registers the reconciler on the multicluster manager.
 //
-// The project watch is ServiceEntitlement in engaged project clusters, via
-// Watches rather than For so every entitlement in a project collapses onto one
-// reconcile. The catalog side (the Service, its agents and their
-// configurations) lives on the root cluster; those watches fan out to every
-// project entitled to the service, so a newly published agent reaches
-// customers without waiting for the resync. Only spec changes count: nothing
-// here reads their status.
+// Four kinds of event enqueue a project:
+//
+//   - a ServiceEntitlement change in that project, via Watches rather than For
+//     so every entitlement in a project collapses onto one reconcile;
+//   - the project being engaged (projectEngagementSource), so a project with
+//     no entitlements at all, including one created after an agent was made
+//     platform-wide, still gets the agents that reach every project;
+//   - a change to the Service, its agents or their configurations on the root
+//     cluster, which fans out to every project entitled to the service, so a
+//     newly published agent reaches customers without waiting for the resync.
+//     Only spec changes count: nothing here reads their status;
+//   - the same ServiceAgent and ServiceAgentConfiguration changes when the
+//     agent is allowlisted and asks, or asked, for None, which also fan out to
+//     every engaged project, because such an agent is not tied to the
+//     projects entitled to its service.
+//
+// All of them use the same request per project, so they collapse in the
+// queue, and capabilityBindingMaxConcurrentReconciles bounds how many projects
+// are written at once however many are queued. The allowlist is read at
+// startup only; changing it restarts the operator, and engagement then
+// enqueues every project.
+//
+// Catalog objects are read through rootMgr's client, the same cache the
+// Service, ServiceAgent and ServiceAgentConfiguration watches are fed from.
 func (r *CapabilityBindingReconciler) SetupWithManager(mgr mcmanager.Manager, rootMgr manager.Manager) error {
 	r.rootClient = rootMgr.GetClient()
 	r.rootAPIReader = rootMgr.GetAPIReader()
 	r.Manager = mgr
-	return mcbuilder.ControllerManagedBy(mgr).
+	c, err := mcbuilder.ControllerManagedBy(mgr).
 		Named("capability-binding").
 		Watches(
 			&servicesv1alpha1.ServiceEntitlement{},
@@ -433,12 +511,7 @@ func (r *CapabilityBindingReconciler) SetupWithManager(mgr mcmanager.Manager, ro
 		WatchesRawSource(source.TypedKind(
 			rootMgr.GetCache(),
 			&servicesv1alpha1.ServiceAgent{},
-			handler.TypedEnqueueRequestsFromMapFunc(
-				func(ctx context.Context, agent *servicesv1alpha1.ServiceAgent) []mcreconcile.Request {
-					// The event carries the agent, so a deleted one still names
-					// the projects whose bindings must go.
-					return r.enqueueProjectsForServiceRef(ctx, agent.Spec.ServiceRef.Name)
-				}),
+			r.agentHandler(),
 			predicate.TypedGenerationChangedPredicate[*servicesv1alpha1.ServiceAgent]{},
 		)).
 		WatchesRawSource(source.TypedKind(
@@ -450,7 +523,108 @@ func (r *CapabilityBindingReconciler) SetupWithManager(mgr mcmanager.Manager, ro
 		WithOptions(controller.TypedOptions[mcreconcile.Request]{
 			MaxConcurrentReconciles: capabilityBindingMaxConcurrentReconciles,
 		}).
-		Complete(r)
+		Build(r)
+	if err != nil {
+		return err
+	}
+	return c.MultiClusterWatch(projectEngagementSource{r: r})
+}
+
+// projectRequest is the one request every trigger uses for a project.
+func projectRequest(project multicluster.ClusterName) mcreconcile.Request {
+	req := mapServiceEntitlementToProjectRequest(context.Background(), nil)[0]
+	req.ClusterName = project
+	return req
+}
+
+// projectEngagementSource enqueues a project once when the manager engages
+// it, and remembers it until it is disengaged.
+//
+// Without it a project with no ServiceEntitlements is never reconciled: the
+// entitlement watch has nothing to report, so it would never receive an agent
+// that needs no entitlement. Engagement is the right moment rather than the
+// Project object appearing on the root cluster, because only then can its
+// control plane be written, and because it covers exactly the projects this
+// manager serves. Under consumer-scoped projection that is the consumer
+// projects of this operator's own services, not every project.
+//
+// After a restart every engaged project is enqueued once; the shared request
+// key and capabilityBindingMaxConcurrentReconciles keep that bounded, a pass
+// over a project with nothing to change makes no writes, and an unentitled
+// project is not requeued unless some agent reaches every project.
+type projectEngagementSource struct {
+	r *CapabilityBindingReconciler
+}
+
+func (s projectEngagementSource) ForCluster(
+	name multicluster.ClusterName,
+	_ cluster.Cluster,
+) (source.TypedSource[mcreconcile.Request], bool, error) {
+	// The root cluster is engaged under the empty name on the all-projects
+	// manager. It is not a project and has nothing to project into.
+	if name == "" {
+		return nil, false, nil
+	}
+	return source.TypedFunc[mcreconcile.Request](func(ctx context.Context, q workqueue.TypedRateLimitingInterface[mcreconcile.Request]) error {
+		s.r.trackProject(ctx, name)
+		q.Add(projectRequest(name))
+		return nil
+	}), true, nil
+}
+
+// trackProject records an engaged project until ctx, the engagement's own
+// context, ends. A token guards against a quick re-engagement being forgotten
+// when the earlier engagement's context closes.
+func (r *CapabilityBindingReconciler) trackProject(ctx context.Context, name multicluster.ClusterName) {
+	token := new(struct{})
+	r.projects.Store(name, token)
+	context.AfterFunc(ctx, func() { r.projects.CompareAndDelete(name, token) })
+}
+
+// enqueueAllProjects asks for a pass over every engaged project.
+func (r *CapabilityBindingReconciler) enqueueAllProjects(q workqueue.TypedRateLimitingInterface[mcreconcile.Request]) {
+	r.projects.Range(func(key, _ any) bool {
+		q.Add(projectRequest(key.(multicluster.ClusterName)))
+		return true
+	})
+}
+
+// agentHandler enqueues the projects entitled to a ServiceAgent's service and,
+// when the agent reaches every project, every engaged project. That is the
+// case when it is allowlisted and asks for None now, or did before the change,
+// which covers such an agent being created, set back to Required, published,
+// retired, or deleted.
+func (r *CapabilityBindingReconciler) agentHandler() handler.TypedEventHandler[*servicesv1alpha1.ServiceAgent, mcreconcile.Request] {
+	type queue = workqueue.TypedRateLimitingInterface[mcreconcile.Request]
+	// The event carries the agent, so a deleted one still names the projects
+	// whose bindings must go. An update enqueues for the old and the new agent.
+	entitled := handler.TypedEnqueueRequestsFromMapFunc(
+		func(ctx context.Context, agent *servicesv1alpha1.ServiceAgent) []mcreconcile.Request {
+			return r.enqueueProjectsForServiceRef(ctx, agent.Spec.ServiceRef.Name)
+		})
+	return handler.TypedFuncs[*servicesv1alpha1.ServiceAgent, mcreconcile.Request]{
+		CreateFunc: func(ctx context.Context, e event.TypedCreateEvent[*servicesv1alpha1.ServiceAgent], q queue) {
+			entitled.Create(ctx, e, q)
+			if r.waivesEntitlement(e.Object) {
+				r.enqueueAllProjects(q)
+			}
+		},
+		UpdateFunc: func(ctx context.Context, e event.TypedUpdateEvent[*servicesv1alpha1.ServiceAgent], q queue) {
+			entitled.Update(ctx, e, q)
+			if r.waivesEntitlement(e.ObjectOld) || r.waivesEntitlement(e.ObjectNew) {
+				r.enqueueAllProjects(q)
+			}
+		},
+		DeleteFunc: func(ctx context.Context, e event.TypedDeleteEvent[*servicesv1alpha1.ServiceAgent], q queue) {
+			entitled.Delete(ctx, e, q)
+			if r.waivesEntitlement(e.Object) {
+				r.enqueueAllProjects(q)
+			}
+		},
+		GenericFunc: func(ctx context.Context, e event.TypedGenericEvent[*servicesv1alpha1.ServiceAgent], q queue) {
+			entitled.Generic(ctx, e, q)
+		},
+	}
 }
 
 // capabilityEntitlementPredicate passes the entitlement changes that decide
@@ -475,12 +649,18 @@ func capabilityEntitlementPredicate() predicate.Predicate {
 // agentConfigurationHandler enqueues the projects of the agent a
 // configuration belongs to. serviceAgentRef can be edited, so an update
 // enqueues the projects of the agent it left as well as the one it joined: the
-// former may need a binding withdrawn.
+// former may need a binding withdrawn. When any such agent reaches every
+// project (allowlisted, asking for None) it enqueues every engaged project, so
+// a new reviewed version of a platform-wide agent reaches projects without an
+// entitlement as soon as it is published rather than on the periodic pass.
 func (r *CapabilityBindingReconciler) agentConfigurationHandler() handler.TypedEventHandler[*servicesv1alpha1.ServiceAgentConfiguration, mcreconcile.Request] {
 	type queue = workqueue.TypedRateLimitingInterface[mcreconcile.Request]
 	enqueue := func(ctx context.Context, q queue, configs ...*servicesv1alpha1.ServiceAgentConfiguration) {
 		for _, req := range r.agentConfigurationRequests(ctx, configs...) {
 			q.Add(req)
+		}
+		if r.configurationsReachEveryProject(ctx, configs...) {
+			r.enqueueAllProjects(q)
 		}
 	}
 	return handler.TypedFuncs[*servicesv1alpha1.ServiceAgentConfiguration, mcreconcile.Request]{
@@ -497,6 +677,27 @@ func (r *CapabilityBindingReconciler) agentConfigurationHandler() handler.TypedE
 			enqueue(ctx, q, e.Object)
 		},
 	}
+}
+
+// configurationsReachEveryProject reports whether any of the configurations
+// belongs to an agent that reaches every project.
+func (r *CapabilityBindingReconciler) configurationsReachEveryProject(
+	ctx context.Context,
+	configs ...*servicesv1alpha1.ServiceAgentConfiguration,
+) bool {
+	for _, sac := range configs {
+		if sac == nil {
+			continue
+		}
+		var agent servicesv1alpha1.ServiceAgent
+		if err := r.rootClient.Get(ctx, types.NamespacedName{Name: sac.Spec.ServiceAgentRef.Name}, &agent); err != nil {
+			continue
+		}
+		if r.waivesEntitlement(&agent) {
+			return true
+		}
+	}
+	return false
 }
 
 // agentConfigurationRequests returns one request per project entitled to the
