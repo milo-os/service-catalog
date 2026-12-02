@@ -144,6 +144,7 @@ rules:
   - services.miloapis.com
   resources:
   - serviceactivationrequests/status
+  - serviceagents/status
   - serviceavailabilities/status
   - serviceconfigurations/status
   - serviceconsumers/status
@@ -157,7 +158,6 @@ rules:
   - services.miloapis.com
   resources:
   - serviceagentconfigurations/status
-  - serviceagents/status
   verbs:
   - get
 - apiGroups:

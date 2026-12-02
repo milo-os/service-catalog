@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
 	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
@@ -113,4 +115,37 @@ func TestCapabilityFanoutFromAgentConfigurationMove(t *testing.T) {
 
 	got = requestedProjects(t, r.agentConfigurationRequests(context.Background(), before, before))
 	assertProjects(t, "an edit that keeps the agent", got, cbProject)
+}
+
+// An allowlisted None agent reaches every engaged project, not only the ones
+// entitled to its service; any other agent's change still reaches the entitled
+// projects, as before.
+func TestCapabilityFanoutAgentHandlerCombinesBothFanOuts(t *testing.T) {
+	ctx := context.Background()
+	r := newCapabilityFanoutReconciler()
+	r.EntitlementFreeAgents = allowlist(cbAgent)
+	for _, p := range []string{cbProject, cbOtherProject, "idle-proj"} {
+		r.trackProject(ctx, multicluster.ClusterName(p))
+	}
+	h := r.agentHandler()
+
+	required := cbAgentWithEntitlement(servicesv1alpha1.PhasePublished, servicesv1alpha1.VisibilityEntitlementRequired)
+	none := cbAgentWithEntitlement(servicesv1alpha1.PhasePublished, servicesv1alpha1.VisibilityEntitlementNone)
+
+	q := newTestQueue()
+	h.Create(ctx, event.TypedCreateEvent[*servicesv1alpha1.ServiceAgent]{Object: required}, q)
+	assertProjects(t, "a Required agent", sortedClusters(drain(q)), cbProject)
+
+	q = newTestQueue()
+	h.Create(ctx, event.TypedCreateEvent[*servicesv1alpha1.ServiceAgent]{Object: none}, q)
+	assertProjects(t, "an allowlisted None agent", sortedClusters(drain(q)), cbProject, "dns-proj", "idle-proj")
+}
+
+func sortedClusters(set map[multicluster.ClusterName]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for name := range set {
+		out = append(out, string(name))
+	}
+	sort.Strings(out)
+	return out
 }
