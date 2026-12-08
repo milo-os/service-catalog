@@ -1,29 +1,20 @@
 # Advisories accepted until the listed date. Re-evaluate before it lapses.
 
-# react-router 6.x is pulled in by Remix 2 (@remix-run/react and
-# @remix-run/server-runtime). Remix 2.17.5 is the latest Remix 2 release and
-# the advisories list fixes only on React Router 7.18.0 and later. Closing
-# these means migrating the UI from Remix 2 to React Router 7 framework mode.
+# minimatch 9.0.9 comes in only through @react-router/fs-routes, the dev-only
+# route-file scanner that flatRoutes() runs at build time. It is not shipped
+# in the runtime image. Every fs-routes 7.x release declares minimatch ^9 and
+# 8.x declares ^10, while both advisories are fixed only in minimatch 11.
+# Overriding to 11 breaks the build: 11 removed makeRe, the one function
+# fs-routes calls. fs-routes feeds makeRe only the static pattern "**/.*" plus
+# the app's ignoredRouteFiles, which is unset, so no untrusted input reaches
+# it. Dropping fs-routes for an explicit route config in app/routes.ts would
+# remove minimatch entirely.
 [[IgnoredVulns]]
-id = "GHSA-337j-9hxr-rhxg"
+id = "GHSA-c859-jr93-m5j4"
 ignoreUntil = 2027-02-28
-reason = "Fixed only in react-router 7.18.0+. The UI runs on Remix 2.17.5 (latest Remix 2), which pins react-router 6.x; the fix needs a migration to React Router 7."
+reason = "Fixed only in minimatch 11.0.8+. Only consumer is the dev-only @react-router/fs-routes (7.x declares ^9, 8.x ^10); minimatch 11 removed makeRe, which fs-routes calls, so an override breaks the build. Input is the static build-time pattern '**/.*'."
 
-[[IgnoredVulns]]
-id = "GHSA-wrjc-x8rr-h8h6"
-ignoreUntil = 2027-02-28
-reason = "Fixed only in react-router 7.18.0+. The UI runs on Remix 2.17.5 (latest Remix 2), which pins react-router 6.x; the fix needs a migration to React Router 7."
-
-# minimatch 9.0.9 and glob 10.5.0 are dev-only dependencies of
-# @remix-run/dev (build tooling), not shipped in the runtime image. Fixes exist
-# only in minimatch 11.0.1 and glob 14.0.2, and the parents declare
-# minimatch ^9 and glob ^10, so an override would force a major across them.
 [[IgnoredVulns]]
 id = "GHSA-g3hv-75wg-m249"
 ignoreUntil = 2027-02-28
-reason = "Fixed only in minimatch 11.0.1+ (no 9.x backport). Dev-only dependency of @remix-run/dev, which declares minimatch ^9; forcing 11 would cross a major its parents do not accept."
-
-[[IgnoredVulns]]
-id = "GHSA-3g3m-2fjr-6pw4"
-ignoreUntil = 2027-02-28
-reason = "Fixed only in glob 14.0.2+ (no 10.x backport). Dev-only dependency of @remix-run/dev via @npmcli/package-json and cacache, which declare glob ^10; forcing 14 would cross a major its parents do not accept."
+reason = "Fixed only in minimatch 11.0.1+. Only consumer is the dev-only @react-router/fs-routes (7.x declares ^9, 8.x ^10); minimatch 11 removed makeRe, which fs-routes calls, so an override breaks the build. Input is the static build-time pattern '**/.*'."
