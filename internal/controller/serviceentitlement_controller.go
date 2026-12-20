@@ -80,6 +80,10 @@ type ServiceEntitlementReconciler struct {
 	Manager       mcmanager.Manager
 	Scheme        *runtime.Scheme
 	wakeups       *engagementWakeups
+
+	// ReviewNotifier tells staff about requests waiting for a provider's
+	// approval. Nil, or one without a webhook, posts nothing.
+	ReviewNotifier *ReviewNotifier
 }
 
 // +kubebuilder:rbac:groups=services.miloapis.com,resources=serviceentitlements,verbs=get;list;watch;create;update;patch;delete
@@ -95,6 +99,7 @@ type ServiceEntitlementReconciler struct {
 // +kubebuilder:rbac:groups=billing.miloapis.com,resources=offers,verbs=get;list;watch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create
 // +kubebuilder:rbac:groups=resourcemanager.miloapis.com,resources=projects,verbs=get
+// +kubebuilder:rbac:groups=resourcemanager.miloapis.com,resources=organizations,verbs=get;list;watch
 
 func (r *ServiceEntitlementReconciler) Reconcile(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("cluster", req.ClusterName)
@@ -222,6 +227,12 @@ func (r *ServiceEntitlementReconciler) Reconcile(ctx context.Context, req mcreco
 	// self-service entitlement going Active was never decided by anyone.
 	if gated {
 		if err := announceDecision(ctx, consumerClient, &entitlement, svc, consumer.Spec.Approval); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	if gated && desiredPhase == servicesv1alpha1.EntitlementPhasePendingApproval {
+		if err := r.ReviewNotifier.notifyPendingReview(ctx, consumerClient, r.rootClient, &entitlement, svc, project); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
