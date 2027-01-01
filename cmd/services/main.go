@@ -68,6 +68,11 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
+// reviewSlackWebhookEnv names the Slack incoming webhook that requests waiting
+// for a provider's approval are posted to. It is read from the environment
+// because the URL is a credential.
+const reviewSlackWebhookEnv = "SERVICES_REVIEW_SLACK_WEBHOOK_URL"
+
 func main() {
 	var enableLeaderElection bool
 	var leaderElectionNamespace string
@@ -80,6 +85,7 @@ func main() {
 	var enableSingleClusterForE2ETests bool
 	var kubeAPIQPS float64
 	var kubeAPIBurst int
+	var staffPortalURL string
 
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -103,6 +109,8 @@ func main() {
 	flag.IntVar(&projectEngagementWorkers, "project-engagement-workers", defaultProjectEngagementWorkers,
 		"Project control planes each Milo provider connects to at once. Each one lists every kind the operator "+
 			"watches in that project, so this bounds the startup load on Milo. Must be positive.")
+	flag.StringVar(&staffPortalURL, "staff-portal-url", "https://staff.datum.net",
+		"Base URL of the staff portal, for links in Slack messages about requests waiting for review.")
 	flag.BoolVar(&enableSingleClusterForE2ETests, "enable-single-cluster-for-e2e-tests", false,
 		"DANGEROUS outside e2e: replaces the Milo multicluster provider with one that resolves every "+
 			"project name (consumer and provider alike) to this single cluster, so ServiceEntitlement/"+
@@ -311,7 +319,14 @@ func main() {
 		}
 	}
 
-	if err = (&controller.ServiceEntitlementReconciler{Scheme: scheme}).SetupWithManager(electedMcMgr, mgr); err != nil {
+	reviewNotifier := &controller.ReviewNotifier{
+		SlackWebhookURL: os.Getenv(reviewSlackWebhookEnv),
+		StaffPortalURL:  staffPortalURL,
+	}
+	if reviewNotifier.SlackWebhookURL == "" {
+		setupLog.Info(reviewSlackWebhookEnv + " not set; requests waiting for review won't be posted to Slack")
+	}
+	if err = (&controller.ServiceEntitlementReconciler{Scheme: scheme, ReviewNotifier: reviewNotifier}).SetupWithManager(electedMcMgr, mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ServiceEntitlement")
 		os.Exit(1)
 	}
